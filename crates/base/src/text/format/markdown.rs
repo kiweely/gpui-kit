@@ -85,8 +85,43 @@ pub(crate) fn parse(source: &str, cx: &mut NodeContext) -> Result<ParsedDocument
     let mut prose = options;
     prose.constructs.math_text = false;
     prose.constructs.math_flow = false;
-    flatten_unclaimed_math(&mut root, source, &prose, cx);
+    if markup_straddles_unclaimed_math(&root, source, cx) {
+        // The dollars were never math, and they broke markup that starts before the span or ends
+        // after it, which re-parsing the span alone cannot restore. A `$$` block stays a block.
+        prose.constructs.math_flow = true;
+        if let Some(plain) = to_mdast(source, &prose) {
+            root = plain?;
+        }
+    } else {
+        flatten_unclaimed_math(&mut root, source, &prose, cx);
+    }
     Ok(ast_to_document(source, root, cx))
+}
+
+/// Whether no plugin claims any inline math in the document and one of its spans may cross the edge of
+/// other markup: a link whose words hold the first amount
+/// (`[$17.00 an hour](https://example.com). Luis earns $16.75`), or emphasis around one amount.
+fn markup_straddles_unclaimed_math(root: &Node, source: &str, cx: &NodeContext) -> bool {
+    fn visit(node: &Node, source: &str, cx: &NodeContext, straddles: &mut bool) -> bool {
+        if let Node::InlineMath(math) = node {
+            let parse_cx = MarkdownParseContext::new(source, cx.offset);
+            if cx
+                .markdown_extensions
+                .parse_inline(node, &parse_cx)
+                .is_some()
+            {
+                return false;
+            }
+            *straddles |= math.value.contains(']') || may_hold_inline_markup(&math.value);
+        }
+        node.children().is_none_or(|children| {
+            children
+                .iter()
+                .all(|child| visit(child, source, cx, straddles))
+        })
+    }
+    let mut straddles = false;
+    visit(root, source, cx, &mut straddles) && straddles
 }
 
 /// Math parsing is on by default, so prose that merely contains two dollar
@@ -2897,6 +2932,44 @@ mod tests {
                 .any(|(range, mark)| mark.italic && node.text[range.clone()] == *"up $2")
         }));
         assert!(document.to_markdown().contains("$1.56"));
+    }
+
+    #[test]
+    fn a_link_that_holds_one_of_two_amounts_stays_a_link() {
+        for (source, text, link) in [
+            (
+                "It is [$17.00 an hour from January 1](https://example.com/wage). Luis earns $16.75.",
+                "It is $17.00 an hour from January 1. Luis earns $16.75.\n",
+                "$17.00 an hour from January 1",
+            ),
+            (
+                "Luis earns $16.75, below [$17.00 an hour](/wage).",
+                "Luis earns $16.75, below $17.00 an hour.\n",
+                "$17.00 an hour",
+            ),
+        ] {
+            let document = parse(source, &mut NodeContext::default()).unwrap();
+            assert_eq!(document.text(), text);
+            let BlockNode::Paragraph(paragraph) = &document.blocks[0] else {
+                panic!()
+            };
+            assert!(
+                paragraph.children.iter().any(|node| {
+                    node.marks.iter().any(|(range, mark)| {
+                        mark.link.is_some() && node.text[range.clone()] == *link
+                    })
+                }),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_math_block_stays_a_block_beside_a_link_with_an_amount() {
+        let source = "[$17 an hour](https://example.com), then $16.\n\n$$\nx^2\n$$";
+        let document = parse(source, &mut NodeContext::default()).unwrap();
+        assert_eq!(document.blocks.len(), 2);
+        assert!(matches!(document.blocks[1], BlockNode::CodeBlock(_)));
     }
 
     #[test]
