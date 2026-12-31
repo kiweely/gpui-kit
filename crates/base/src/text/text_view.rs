@@ -1099,7 +1099,10 @@ impl Element for TextView {
             .is_a11y_active()
             .then(|| {
                 let scale = window.scale_factor();
-                state.update(cx, |state, _| state.accessibility_text_runs(scale))
+                // A read: updating the state here would mark it changed on
+                // every frame, and nothing that shows this view could be drawn
+                // again from the last frame while a screen reader is connected.
+                state.read(cx).accessibility_text_runs(scale)
             })
             .flatten();
         TextViewPrepaintState {
@@ -3806,9 +3809,7 @@ mod tests {
                 let quad = window
                     .painted_quads()
                     .into_iter()
-                    .find(|quad| {
-                        quad.background == head && quad.corner_radii != Default::default()
-                    })
+                    .find(|quad| quad.background == head && quad.corner_radii != Default::default())
                     .unwrap_or_else(|| panic!("{mode}: the header background quad is painted"));
                 (quad, window.scale_factor())
             });

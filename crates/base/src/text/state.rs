@@ -2,6 +2,7 @@ use futures::Stream as _;
 #[cfg(not(target_family = "wasm"))]
 use std::time::Instant;
 use std::{
+    cell::RefCell,
     ops::{Range, RangeInclusive},
     pin::Pin,
     rc::Rc,
@@ -153,8 +154,10 @@ pub struct TextViewState {
     selected_text_override: Option<String>,
     select_all: bool,
     /// The last text runs built for the accessibility tree, with the
-    /// (revision, select-all, scale) they were built for.
-    a11y_text_runs: Option<((usize, bool, f32), Rc<A11yTextRuns>)>,
+    /// (revision, select-all, scale) they were built for. Behind a cell: a
+    /// frame asks for them by reading the state, so asking never counts as
+    /// changing it.
+    a11y_text_runs: RefCell<Option<((usize, bool, f32), Rc<A11yTextRuns>)>>,
     pub(super) auto_scroll: AutoScroll,
     pub(super) selection_adapter: TextViewSelectionAdapter,
 
@@ -236,7 +239,7 @@ impl TextViewState {
             multi_click_selection: None,
             selected_text_override: None,
             select_all: false,
-            a11y_text_runs: None,
+            a11y_text_runs: RefCell::new(None),
             selectable: false,
             hover_cursor: None,
             selection_format: SelectionFormat::default(),
@@ -689,9 +692,14 @@ impl TextViewState {
     ///
     /// The runs are kept until the text, the select-all or the scale changes, so a long
     /// document is not split into characters again on every frame.
-    pub(super) fn accessibility_text_runs(&mut self, scale: f32) -> Option<Rc<A11yTextRuns>> {
+    ///
+    /// This reads the state. The view asks on every frame drawn while an assistive client
+    /// is connected, and a state written on every frame is a state that changed on every
+    /// frame: whatever shows the view would lay it out and paint it again each time, for
+    /// every reply of a long conversation.
+    pub(super) fn accessibility_text_runs(&self, scale: f32) -> Option<Rc<A11yTextRuns>> {
         let key = (self.committed_revision, self.select_all, scale);
-        if let Some((cached, runs)) = &self.a11y_text_runs
+        if let Some((cached, runs)) = &*self.a11y_text_runs.borrow()
             && *cached == key
         {
             return Some(runs.clone());
@@ -700,7 +708,7 @@ impl TextViewState {
         let text = text.as_str();
         let selection = self.select_all.then_some((0, text.len()));
         let runs = Rc::new(A11yTextRuns::capture(text, selection, scale, |_| None)?);
-        self.a11y_text_runs = Some((key, runs.clone()));
+        *self.a11y_text_runs.borrow_mut() = Some((key, runs.clone()));
         Some(runs)
     }
 
@@ -2364,7 +2372,7 @@ mod tests {
         let state = cx.update(|cx| cx.new(|cx| TextViewState::markdown("Hello **world**", cx)));
         cx.run_until_parked();
         let runs = |state: &Entity<TextViewState>, cx: &mut TestAppContext| {
-            state.update(cx, |state, _| state.accessibility_text_runs(1.).unwrap())
+            state.read_with(cx, |state, _| state.accessibility_text_runs(1.).unwrap())
         };
 
         let first = runs(&state, cx);
