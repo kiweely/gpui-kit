@@ -3295,8 +3295,11 @@ fn retain_text_selection_state(
             .0
             .insert(window_id, state.downgrade());
     }
-    state.update(cx, |state, cx| {
-        if state.mouse_lifecycle.is_empty() {
+    // Subscribed once, and asked by reading: updating the window's selection
+    // state every frame would change it, and every text view that reads it,
+    // on every frame.
+    if state.read(cx).mouse_lifecycle.is_empty() {
+        state.update(cx, |state, cx| {
             state.mouse_lifecycle = vec![
                 cx.observe_window_bounds(window, |state, _, cx| state.end(cx)),
                 cx.observe_window_activation(window, |state, window, cx| {
@@ -3305,8 +3308,8 @@ fn retain_text_selection_state(
                     }
                 }),
             ];
-        }
-    });
+        });
+    }
     state
 }
 
